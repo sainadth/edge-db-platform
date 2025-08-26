@@ -1,0 +1,264 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: default # Assuming deployment in default namespace
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prometheus
+rules:
+- apiGroups: [""]
+  resources:
+  - nodes
+  - nodes/metrics
+  - services
+  - endpoints
+  - pods
+  verbs: ["get", "list", "watch"]
+- apiGroups:
+  - extensions
+  resources:
+  - ingresses
+  verbs: ["get", "list", "watch"]
+- nonResourceURLs: ["/metrics"]
+  verbs: ["get"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: prometheus
+subjects:
+- kind: ServiceAccount
+  name: prometheus
+  namespace: default
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: default
+data:
+  prometheus.yml: |-
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+    # Add rule file reference at the top level
+    rule_files:
+      - /etc/prometheus/alert.rules.yml
+    scrape_configs:
+      - job_name: 'prometheus'
+        static_configs:
+          - targets: ['prometheus-service:9090'] # Use service name now
+
+      - job_name: 'node-exporter'
+        kubernetes_sd_configs:
+          - role: node
+        relabel_configs:
+          # Use node labels
+          - action: labelmap
+            regex: __meta_kubernetes_node_label_(.+)
+          # Target the node's InternalIP address and port 9100
+          - source_labels: [__meta_kubernetes_node_address_InternalIP]
+            # Need temporary address as target_label cannot be __address__ directly when replacement depends on source_labels
+            target_label: __tmp_node_ip
+          - source_labels: [__tmp_node_ip]
+            regex: (.+)
+            target_label: __address__
+            replacement: ${1}:9100
+
+      - job_name: 'kube-state-metrics'
+        kubernetes_sd_configs:
+          - role: endpoints
+        relabel_configs:
+        - source_labels: [__meta_kubernetes_endpoints_name]
+          regex: kube-state-metrics-service
+          action: keep
+        - source_labels: [__meta_kubernetes_endpoint_address_target_kind]
+          regex: Pod
+          action: keep
+        # Specify the correct port name from the KSM service
+        - source_labels: [__meta_kubernetes_endpoint_port_name]
+          regex: http-metrics
+          action: keep
+
+      - job_name: 'rabbitmq'
+        static_configs:
+          - targets: ['rabbitmq-service:15692'] # Target the service on the metrics port
+
+      - job_name: 'kubernetes-pods'
+        kubernetes_sd_configs:
+          - role: pod
+        relabel_configs:
+          # Scrape pods annotated with prometheus.io/scrape=true
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: true
+          # Use path from annotation or default /metrics
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+            action: replace
+            target_label: __metrics_path__
+            regex: (.+)
+          # Use port from annotation
+          - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            action: replace
+            regex: ([^:]+)(?::\d+)?;(\d+)
+            replacement: $1:$2
+            target_label: __address__
+          # Add standard pod labels
+          - action: labelmap
+            regex: __meta_kubernetes_pod_label_(.+)
+          - source_labels: [__meta_kubernetes_namespace]
+            action: replace
+            target_label: kubernetes_namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            action: replace
+            target_label: kubernetes_pod_name
+
+      # Add scrape job for your custom apps if they expose metrics
+      # - job_name: 'edge-app'
+      #   kubernetes_sd_configs:
+      #     - role: pod
+      #   relabel_configs:
+      #   - source_labels: [__meta_kubernetes_pod_label_app]
+      #     regex: edge-app
+      #     action: keep
+      #   # Add port annotation check if needed
+      # - job_name: 'central-app'
+      #   kubernetes_sd_configs:
+      #     - role: pod
+      #   relabel_configs:
+      #   - source_labels: [__meta_kubernetes_pod_label_app]
+      #     regex: central-app
+      #     action: keep
+      #   # Add port annotation check if needed
+
+  # Add the alerting rules file content
+  alert.rules.yml: |-
+    groups:
+    - name: kubernetes-alerts
+      rules:
+      # Alert when a pod has been CrashLooping for more than 1 hour
+      - alert: KubePodCrashLooping
+        expr: rate(kube_pod_container_status_restarts_total[1h]) * 3600 > 3
+        for: 1h
+        labels:
+          severity: critical
+        annotations:
+          summary: Pod {{ $labels.pod }} in namespace {{ $labels.namespace }} is crash looping.
+          description: Pod {{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }}) has been restarting frequently for more than 1 hour.
+
+      # Alert when a pod uses more than 80% of its allocated CPU limit
+      # Note: Requires cAdvisor metrics exposed by kubelet & proper CPU limits set in deployments.
+      - alert: KubePodCPUHigh
+        expr: sum(rate(container_cpu_usage_seconds_total{image!="", container!="POD"}[5m])) by (namespace, pod, container) / sum(kube_pod_container_resource_limits{resource="cpu"}) by (namespace, pod, container) * 100 > 80
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: High CPU usage for pod {{ $labels.pod }} in namespace {{ $labels.namespace }}.
+          description: Pod {{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }}) is using over 80% of its CPU limit.
+
+      # Alert when a pod uses more than 80% of its allocated Memory limit
+      # Note: Requires cAdvisor metrics & proper Memory limits set.
+      - alert: KubePodMemoryHigh
+        expr: sum(container_memory_working_set_bytes{image!="", container!="POD"}) by (namespace, pod, container) / sum(kube_pod_container_resource_limits{resource="memory"}) by (namespace, pod, container) * 100 > 80
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: High Memory usage for pod {{ $labels.pod }} in namespace {{ $labels.namespace }}.
+          description: Pod {{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }}) is using over 80% of its Memory limit.
+
+      # Alert when Prometheus fails to scrape a target
+      - alert: PrometheusTargetScrapeFailed
+        expr: up == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Prometheus failed to scrape target {{ $labels.job }}/{{ $labels.instance }}.
+          description: Prometheus could not scrape target {{ $labels.instance }} of job {{ $labels.job }} for more than 5 minutes.
+
+      # Alert when Node Exporter is down
+      - alert: NodeExporterDown
+        expr: absent(up{job="node-exporter"})
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Node Exporter is down on instance {{ $labels.instance }}.
+          description: Node Exporter process is down for instance {{ $labels.instance }}.
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus-deployment
+  namespace: default
+  labels:
+    app: prometheus
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      serviceAccountName: prometheus
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v2.54.1 # Use a specific recent version
+          args:
+            - "--config.file=/etc/prometheus/prometheus.yml"
+            - "--storage.tsdb.path=/prometheus/"
+            - "--web.console.libraries=/usr/share/prometheus/console_libraries"
+            - "--web.console.templates=/usr/share/prometheus/consoles"
+            - "--web.enable-lifecycle" # Allows config reload via API
+          ports:
+            - containerPort: 9090
+          # Define resource requests and limits
+          resources:
+            requests:
+              memory: "512Mi"
+              cpu: "200m"
+            limits:
+              memory: "1Gi"
+              cpu: "500m"
+          volumeMounts:
+            - name: config-volume
+              mountPath: /etc/prometheus/
+            - name: storage-volume
+              mountPath: /prometheus/
+      volumes:
+        - name: config-volume
+          configMap:
+            name: prometheus-config
+        - name: storage-volume
+          emptyDir: {}
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus-service
+  namespace: default
+spec:
+  selector:
+    app: prometheus
+  ports:
+    - protocol: TCP
+      port: 9090
+      targetPort: 9090
+  type: ClusterIP # Internal service initially 

@@ -1,0 +1,43 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: central-app
+  labels:
+    app: central-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: central-app
+  template:
+    metadata:
+      labels:
+        app: central-app
+      annotations:
+        prometheus.io/scrape: 'true'
+        prometheus.io/port: '8000'
+        prometheus.io/path: '/metrics'
+    spec:
+      containers:
+      - name: central-app-container
+        image: central-app:latest
+        imagePullPolicy: Never # Use local image
+        command: ["python", "/usr/src/app/central_app.py"]
+        ports:
+        - containerPort: 8000 # Add metrics port
+          name: http-metrics
+        # Define resource requests and limits
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "150m"
+          limits:
+            memory: "256Mi"
+            cpu: "300m"
+        env:
+          - name: POSTGRES_PASSWORD
+            value: "password"
+          - name: METRICS_PORT
+            value: "8000"
+      nodeSelector:
+        node-role: central # Schedule on the central node 

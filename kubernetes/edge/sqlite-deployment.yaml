@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sqlite-app
+  labels:
+    app: edge-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: edge-app
+  template:
+    metadata:
+      labels:
+        app: edge-app
+      annotations:
+        prometheus.io/scrape: 'true'
+        prometheus.io/port: '8000'
+        prometheus.io/path: '/metrics' # Default path
+    spec:
+      containers:
+      - name: edge-app-container
+        image: edge-app:latest
+        imagePullPolicy: Never
+        command: ["python", "/usr/src/app/edge_app.py"]
+        ports:
+        - containerPort: 8000 # Add metrics port
+          name: http-metrics
+        # Added security context to allow tc command
+        securityContext:
+          capabilities:
+            add:
+              - NET_ADMIN
+        # Define resource requests and limits
+        resources:
+          requests:
+            memory: "64Mi"  # memory request for edge
+            cpu: "100m"    # 10% of a CPU core
+          limits:
+            memory: "128Mi" # Double the request as a limit
+            cpu: "250m"    # Limit to 25% of a CPU core
+        env:
+        - name: METRICS_PORT
+          value: "8000"
+        - name: SIMULATE_LATENCY_MS
+          value: "100"
+        - name: SIMULATE_PACKET_LOSS_PERCENT
+          value: "5.0"
+        # --- Network Outage Simulation --- #
+        - name: SIMULATE_NETWORK_OUTAGE_ENABLED
+          value: "true" # Set to "false" to disable
+        - name: SIMULATE_ONLINE_DURATION_SECONDS
+          value: "60"   # e.g., 1 minute online
+        - name: SIMULATE_OUTAGE_DURATION_SECONDS
+          value: "30"   # e.g., 30 seconds offline
+        # --------------------------------- #
+        volumeMounts:
+          - name: sqlite-data
+            mountPath: /data
+      nodeSelector:
+        node-role: edge
+      volumes:
+        - name: sqlite-data
+          persistentVolumeClaim:
+            claimName: sqlite-pvc
